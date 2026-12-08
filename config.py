@@ -1,4 +1,4 @@
-"""Centralized configuration and tunable parameters for the Huss-Huss CV app."""
+"""Centralized configuration and tunable parameters for the Huss-Huss & Anime Jutsu CV app."""
 
 from pathlib import Path
 
@@ -7,13 +7,21 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 SOURCE_MP3_PATH = BASE_DIR / "huss.mp3"
+DOMAIN_MP3_PATH = BASE_DIR / "ryouiki-tenkai.mp3"
+CHIDORI_MP3_PATH = BASE_DIR / "chidori_sound.mp3"
 
 ASSETS_DIR = BASE_DIR / "assets"
 SFX_WAV_PATH = ASSETS_DIR / "huss_sfx.wav"
+DOMAIN_WAV_PATH = ASSETS_DIR / "domain_sfx.wav"
+CHIDORI_WAV_PATH = ASSETS_DIR / "chidori_sfx.wav"
+DOMAIN_BG_IMAGE_PATH = ASSETS_DIR / "domain_bg.jpg"
 
 MODELS_DIR = BASE_DIR / "models"
 HAND_MODEL_PATH = MODELS_DIR / "hand_landmarker.task"
 POSE_MODEL_PATH = MODELS_DIR / "pose_landmarker_lite.task"
+
+RECORDINGS_DIR = BASE_DIR / "recordings"
+RECORD_FPS = 30.0
 
 HAND_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -30,10 +38,10 @@ POSE_MODEL_URL = (
 CAMERA_INDEX = 0
 FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
-WINDOW_NAME = "Huss-Huss & 3D Hologram CV"
+WINDOW_NAME = "Huss-Huss & Anime Jutsu 3D CV"
 
 # ---------------------------------------------------------------------------
-# Audio SFX Extraction & Playback
+# Audio SFX Extraction & Dynamic Playback
 # ---------------------------------------------------------------------------
 SFX_SAMPLE_RATE = 44100
 SFX_START_SEC = 2.25
@@ -41,13 +49,23 @@ SFX_END_SEC = 2.48
 SFX_FADE_IN_MS = 5.0
 SFX_FADE_OUT_MS = 15.0
 SFX_GAIN = 0.92
-SFX_MAX_VOICES = 6
+SFX_MAX_VOICES = 8
+
+DOMAIN_SFX_START_SEC = 1.45
+DOMAIN_SFX_END_SEC = 9.10
+CHIDORI_SFX_START_SEC = 0.00
+CHIDORI_SFX_END_SEC = 6.20
+
+HUSS_PITCH_STEP = 0.055
+HUSS_PITCH_MAX = 1.24
+AMBIENT_HUM_MAX_VOL = 0.075
 
 # ---------------------------------------------------------------------------
-# MediaPipe Tracking & One-Euro Smoothing
+# MediaPipe Tracking (Async LIVE_STREAM) & One-Euro Smoothing
 # ---------------------------------------------------------------------------
+USE_ASYNC_TRACKER = True
 TRACKER_INFER_WIDTH = 640
-POSE_RUN_EVERY_N_FRAMES = 3
+POSE_RUN_EVERY_N_FRAMES = 2
 
 HAND_MIN_DETECTION_CONF = 0.30
 HAND_MIN_PRESENCE_CONF = 0.30
@@ -111,21 +129,93 @@ VISIBILITY_OUT_SPEED = 8.0
 SPHERE_AUTO_SPIN_RAD_PER_SEC = 0.85
 
 # ---------------------------------------------------------------------------
-# Colors (OpenCV BGR)
+# Interactive VFX & Particles
 # ---------------------------------------------------------------------------
-RECT_GRAD_LEFT_BGR = (255, 240, 0)           # Electric Cyan (#00F0FF)
-RECT_GRAD_MID_BGR = (255, 95, 90)            # Vibrant Indigo-Blue (#5A5FFF)
-RECT_GRAD_RIGHT_BGR = (255, 65, 215)         # Neon Magenta-Purple (#D741FF)
-
-COLOR_CUBE_BGR = (255, 160, 110)             # Blended rect accent for HUD/morph
-COLOR_SPHERE_BGR = (255, 70, 185)            # Vibrant Neon Purple (#B946FF)
-COLOR_SPHERE_HIGHLIGHT_BGR = (255, 195, 245) # Bright Lavender-White Highlight (#F5C3FF)
-COLOR_LEFT_HAND_BGR = (255, 235, 0)          # Cyan skeleton
-COLOR_RIGHT_HAND_BGR = (210, 90, 255)        # Neon Purple-Pink skeleton
-COLOR_FINGERTIP_BGR = (60, 60, 255)          # Red fingertip dots
+ORBIT_PARTICLE_COUNT = 28
+HAND_TRAIL_LENGTH = 10
+HAND_TRAIL_MIN_SPEED_PX = 240.0
 
 # ---------------------------------------------------------------------------
-# 3D Wireframe Renderer
+# Anime Jutsu Thresholds
+# ---------------------------------------------------------------------------
+DOMAIN_TIP_DIST_MAX = 0.25
+DOMAIN_V_ANGLE_MAX_DEG = 11.0
+DOMAIN_HOLD_SEC = 0.22
+
+HOLLOW_SEPARATE_FRAME_FRAC = 0.24
+HOLLOW_MERGE_FRAME_FRAC = 0.16
+HOLLOW_SUPERCHARGE_SEC = 2.6
+
+CHIDORI_HOLD_SEC = 0.3
+
+BANG_COOLDOWN_SEC = 0.35
+BANG_RECOIL_VEL_RATIO = 2.0
+BANG_THUMB_DROP_RATIO = 0.44
+JUTSU_SUPPRESS_HOLO_COOLDOWN_SEC = 0.35
+
+# ---------------------------------------------------------------------------
+# Color Themes (OpenCV BGR, cycled with [C])
+# ---------------------------------------------------------------------------
+COLOR_THEMES = [
+    {
+        "name": "Cyber Cyan-Purple",
+        "rect_left": (255, 240, 0),
+        "rect_mid": (255, 95, 90),
+        "rect_right": (255, 65, 215),
+        "rect_accent": (255, 160, 110),
+        "sphere": (255, 70, 185),
+        "sphere_hl": (255, 195, 245),
+        "left_hand": (255, 235, 0),
+        "right_hand": (210, 90, 255),
+    },
+    {
+        "name": "Solar Gold-Magenta",
+        "rect_left": (0, 220, 255),
+        "rect_mid": (40, 110, 255),
+        "rect_right": (210, 45, 255),
+        "rect_accent": (80, 175, 255),
+        "sphere": (120, 75, 255),
+        "sphere_hl": (210, 235, 255),
+        "left_hand": (0, 215, 255),
+        "right_hand": (215, 65, 255),
+    },
+    {
+        "name": "Emerald Matrix",
+        "rect_left": (230, 255, 60),
+        "rect_mid": (90, 255, 90),
+        "rect_right": (40, 220, 170),
+        "rect_accent": (130, 255, 110),
+        "sphere": (65, 255, 85),
+        "sphere_hl": (210, 255, 220),
+        "left_hand": (230, 255, 80),
+        "right_hand": (65, 255, 120),
+    },
+    {
+        "name": "Crimson Inferno",
+        "rect_left": (0, 170, 255),
+        "rect_mid": (35, 60, 255),
+        "rect_right": (130, 25, 245),
+        "rect_accent": (50, 110, 255),
+        "sphere": (45, 45, 255),
+        "sphere_hl": (195, 215, 255),
+        "left_hand": (0, 190, 255),
+        "right_hand": (60, 55, 255),
+    },
+]
+
+# Default color aliases for backwards compatibility
+RECT_GRAD_LEFT_BGR = COLOR_THEMES[0]["rect_left"]
+RECT_GRAD_MID_BGR = COLOR_THEMES[0]["rect_mid"]
+RECT_GRAD_RIGHT_BGR = COLOR_THEMES[0]["rect_right"]
+COLOR_CUBE_BGR = COLOR_THEMES[0]["rect_accent"]
+COLOR_SPHERE_BGR = COLOR_THEMES[0]["sphere"]
+COLOR_SPHERE_HIGHLIGHT_BGR = COLOR_THEMES[0]["sphere_hl"]
+COLOR_LEFT_HAND_BGR = COLOR_THEMES[0]["left_hand"]
+COLOR_RIGHT_HAND_BGR = COLOR_THEMES[0]["right_hand"]
+COLOR_FINGERTIP_BGR = (60, 60, 255)
+
+# ---------------------------------------------------------------------------
+# 3D Wireframe Renderer & Elastic Physics
 # ---------------------------------------------------------------------------
 MESH_SUBDIVISIONS = 8
 RECT_GRID_U = 12

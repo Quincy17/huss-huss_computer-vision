@@ -1,4 +1,4 @@
-"""Dynamic bold subtitle renderer with neon highlight pill, elastic pop, and swipe slash FX."""
+"""Cached bold subtitle renderer with neon highlight pill, anime callouts, and half-res slash FX."""
 
 from __future__ import annotations
 
@@ -22,16 +22,22 @@ class _SlashTrail:
 
 
 class SubtitleFXRenderer:
-    """Renders kinetic combo 'HUSS!' subtitles with a glowing highlight pill and swipe slash."""
+    """Renders kinetic combo 'HUSS!' subtitles & anime callouts with cached RGBA patches."""
 
     def __init__(self) -> None:
         self._combo_count = 0
         self._streak_total = 0
         self._last_trigger_t = -10.0
+        self._mode = "HUSS"  # "HUSS" or "CALLOUT"
+        self._callout_text = ""
+        self._callout_accent_rgb = (195, 80, 255)
         self._slashes: list[_SlashTrail] = []
         self._base_font_size = 58
         self._font_path = self._find_bold_font()
         self._font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+
+        self._patch_cache_key: Optional[tuple] = None
+        self._patch_cache_rgba: Optional[np.ndarray] = None
 
     @staticmethod
     def _find_bold_font() -> Optional[str]:
@@ -58,6 +64,10 @@ class SubtitleFXRenderer:
                 self._font_cache[size] = ImageFont.load_default()
         return self._font_cache[size]
 
+    @property
+    def current_streak(self) -> int:
+        return self._streak_total
+
     def trigger(
         self,
         now: float,
@@ -65,13 +75,14 @@ class SubtitleFXRenderer:
         start_px: Optional[tuple[float, float]] = None,
         end_px: Optional[tuple[float, float]] = None,
         frame_shape: tuple[int, int] = (720, 1280),
-    ) -> None:
-        if now - self._last_trigger_t <= config.SUBTITLE_COMBO_WINDOW_SEC:
+    ) -> int:
+        if self._mode == "HUSS" and (now - self._last_trigger_t) <= config.SUBTITLE_COMBO_WINDOW_SEC:
             self._streak_total += 1
             self._combo_count = min(self._combo_count + 1, config.SUBTITLE_MAX_WORDS)
         else:
             self._streak_total = 1
             self._combo_count = 1
+        self._mode = "HUSS"
         self._last_trigger_t = now
 
         if start_px is None or end_px is None:
@@ -87,6 +98,19 @@ class SubtitleFXRenderer:
         self._slashes.append(
             _SlashTrail(start_px=start_px, end_px=end_px, trigger_t=now, direction=direction)
         )
+        return self._streak_total
+
+    def trigger_callout(
+        self,
+        now: float,
+        text: str,
+        accent_rgb: tuple[int, int, int] = (195, 80, 255),
+    ) -> None:
+        """Show a bold highlighted anime jutsu title without overwriting combo timing poorly."""
+        self._mode = "CALLOUT"
+        self._callout_text = text
+        self._callout_accent_rgb = accent_rgb
+        self._last_trigger_t = now
 
     def _render_slashes(self, frame: np.ndarray, now: float) -> np.ndarray:
         active = [s for s in self._slashes if (now - s.trigger_t) < config.SLASH_DURATION_SEC]
@@ -109,7 +133,6 @@ class SubtitleFXRenderer:
             arc = ((1.0 - ts) ** 2) * p0 + 2.0 * (1.0 - ts) * ts * mid + (ts**2) * p1
             pts = np.round(arc).astype(np.int32)
 
-            # Neon gold/cyan outer slash + bright white core
             outer_col = (0, int(230 * fade), int(255 * fade))
             core_col = (int(255 * fade), int(255 * fade), int(255 * fade))
             for i in range(len(pts) - 1):
@@ -125,7 +148,6 @@ class SubtitleFXRenderer:
                     cv2.LINE_AA,
                 )
 
-            # Small kinetic energy sparks near the end tip
             dir_vec = p1 - p0
             norm = float(np.linalg.norm(dir_vec))
             if norm > 1e-3:
@@ -148,12 +170,11 @@ class SubtitleFXRenderer:
 
     def _compute_anim_state(self, age: float) -> tuple[float, float]:
         pop = config.SUBTITLE_POP_SEC
-        hold = config.SUBTITLE_HOLD_SEC
+        hold = config.SUBTITLE_HOLD_SEC + (0.25 if self._mode == "CALLOUT" else 0.0)
         fade = config.SUBTITLE_FADE_SEC
 
         if age < pop:
             t = age / max(pop, 1e-4)
-            # Elastic overshoot 0.65 -> 1.24 -> 1.0
             scale = 0.65 + 0.59 * math.sin(t * math.pi * 0.72)
             if t > 0.75:
                 scale = 1.24 - 0.24 * ((t - 0.75) / 0.25)
@@ -166,26 +187,23 @@ class SubtitleFXRenderer:
         scale = 1.0 + 0.06 * t_fade
         return scale, alpha
 
-    def render(self, frame: np.ndarray, now: float) -> np.ndarray:
-        frame = self._render_slashes(frame, now)
-
-        total_life = config.SUBTITLE_POP_SEC + config.SUBTITLE_HOLD_SEC + config.SUBTITLE_FADE_SEC
-        age = now - self._last_trigger_t
-        if age < 0.0 or age > total_life or self._combo_count <= 0:
-            return frame
-
-        scale, alpha = self._compute_anim_state(age)
-        if alpha <= 0.01:
-            return frame
-
-        fh, fw = frame.shape[:2]
-        font_px = max(24, int(self._base_font_size * (fh / 720.0) * scale))
+    def _build_subtitle_patch(self, font_px: int) -> np.ndarray:
         font = self._get_font(font_px)
 
-        words = ["HUSS" for _ in range(self._combo_count - 1)] + ["HUSS!"]
-        gap = max(12, int(font_px * 0.28))
+        if self._mode == "CALLOUT":
+            words = [self._callout_text]
+            pill_rgb = self._callout_accent_rgb
+            ink_rgb = (255, 255, 255)
+            stroke_rgb = (16, 12, 28)
+            streak_badge = 0
+        else:
+            words = ["HUSS" for _ in range(self._combo_count - 1)] + ["HUSS!"]
+            pill_rgb = (255, 232, 18)
+            ink_rgb = (18, 22, 34)
+            stroke_rgb = (255, 255, 255)
+            streak_badge = self._streak_total
 
-        # Measure each word using a scratch draw context
+        gap = max(12, int(font_px * 0.28))
         dummy = Image.new("RGBA", (8, 8))
         d_draw = ImageDraw.Draw(dummy)
         boxes = [d_draw.textbbox((0, 0), w_txt, font=font, stroke_width=4) for w_txt in words]
@@ -202,14 +220,10 @@ class SubtitleFXRenderer:
 
         patch = Image.new("RGBA", (total_w, max_h), (0, 0, 0, 0))
         glow_layer = Image.new("RGBA", (total_w, max_h), (0, 0, 0, 0))
-
         g_draw = ImageDraw.Draw(glow_layer)
-        p_draw = ImageDraw.Draw(patch)
 
-        # Locate the last word ("HUSS!") for the eye-catching neon highlight pill
         cursor_x = pad_x
         center_y = max_h // 2
-
         word_positions: list[tuple[int, int, int, int, str]] = []
         for idx, w_txt in enumerate(words):
             bw, bh = widths[idx], heights[idx]
@@ -218,7 +232,6 @@ class SubtitleFXRenderer:
             word_positions.append((x0, y0, bw, bh, w_txt))
             cursor_x += bw + gap
 
-        # Highlight pill behind the newest word
         lx0, _ly0, lbw, lbh, _ = word_positions[-1]
         pill_rect = [
             lx0 - pill_pad_x,
@@ -228,11 +241,10 @@ class SubtitleFXRenderer:
         ]
         radius = max(10, int(font_px * 0.24))
 
-        # Outer glowing halo behind the pill (fast OpenCV GaussianBlur on RGBA array)
         g_draw.rounded_rectangle(
             [pill_rect[0] - 6, pill_rect[1] - 6, pill_rect[2] + 6, pill_rect[3] + 6],
             radius=radius + 6,
-            fill=(255, 225, 0, 225),
+            fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 225),
         )
         glow_rgba = np.array(glow_layer, dtype=np.uint8)
         sigma = max(4.0, float(font_px) * 0.16)
@@ -240,33 +252,25 @@ class SubtitleFXRenderer:
         patch = Image.alpha_composite(patch, Image.fromarray(glow_rgba, mode="RGBA"))
         p_draw = ImageDraw.Draw(patch)
 
-        # Crisp Electric Yellow neon pill with bright white inner rim
         p_draw.rounded_rectangle(
             pill_rect,
             radius=radius,
-            fill=(255, 232, 18, 245),
+            fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 242),
             outline=(255, 255, 255, 255),
             width=3,
         )
 
-        # Draw each word
         for idx, (x0, y0, _bw, _bh, w_txt) in enumerate(word_positions):
             is_active = idx == len(word_positions) - 1
             if is_active:
-                # High-contrast bold dark ink inside neon yellow pill + subtle inner glow
-                p_draw.text(
-                    (x0 + 2, y0 + 2),
-                    w_txt,
-                    font=font,
-                    fill=(0, 0, 0, 140),
-                )
+                p_draw.text((x0 + 2, y0 + 2), w_txt, font=font, fill=(0, 0, 0, 140))
                 p_draw.text(
                     (x0, y0),
                     w_txt,
                     font=font,
-                    fill=(18, 22, 34, 255),
-                    stroke_width=2,
-                    stroke_fill=(255, 255, 255, 190),
+                    fill=(ink_rgb[0], ink_rgb[1], ink_rgb[2], 255),
+                    stroke_width=3 if self._mode == "CALLOUT" else 2,
+                    stroke_fill=(stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 215),
                 )
             else:
                 p_draw.text(
@@ -278,14 +282,11 @@ class SubtitleFXRenderer:
                     stroke_fill=(12, 16, 26, 255),
                 )
 
-        # Optional streak badge if > 3 rapid swipes
-        if self._streak_total >= 4:
+        if streak_badge >= 4:
             badge_font = self._get_font(max(16, int(font_px * 0.40)))
-            badge_txt = f"x{self._streak_total}"
-            bx = pill_rect[2] - 10
-            by = pill_rect[1] - 14
+            badge_txt = f"x{streak_badge}"
             p_draw.text(
-                (bx, by),
+                (pill_rect[2] - 10, pill_rect[1] - 14),
                 badge_txt,
                 font=badge_font,
                 fill=(0, 245, 255, 255),
@@ -293,19 +294,52 @@ class SubtitleFXRenderer:
                 stroke_fill=(10, 15, 30, 255),
             )
 
-        rgba = np.array(patch, dtype=np.uint8)
-        # Convert RGBA -> BGRA for OpenCV frame blending
+        return np.array(patch, dtype=np.uint8)
+
+    def render(self, frame: np.ndarray, now: float) -> np.ndarray:
+        frame = self._render_slashes(frame, now)
+
+        extra_hold = 0.25 if self._mode == "CALLOUT" else 0.0
+        total_life = (
+            config.SUBTITLE_POP_SEC + config.SUBTITLE_HOLD_SEC + extra_hold + config.SUBTITLE_FADE_SEC
+        )
+        age = now - self._last_trigger_t
+        if age < 0.0 or age > total_life or (self._mode == "HUSS" and self._combo_count <= 0):
+            return frame
+
+        scale, alpha = self._compute_anim_state(age)
+        if alpha <= 0.01:
+            return frame
+
+        fh, fw = frame.shape[:2]
+        base_sz = self._base_font_size * (0.85 if self._mode == "CALLOUT" else 1.0)
+        font_px = max(24, int(base_sz * (fh / 720.0) * scale))
+
+        cache_key = (
+            self._mode,
+            self._combo_count,
+            self._streak_total if self._streak_total >= 4 else 0,
+            self._callout_text,
+            self._callout_accent_rgb,
+            font_px,
+        )
+        if self._patch_cache_key != cache_key or self._patch_cache_rgba is None:
+            self._patch_cache_rgba = self._build_subtitle_patch(font_px)
+            self._patch_cache_key = cache_key
+
+        rgba = self._patch_cache_rgba
+        max_h, total_w = rgba.shape[:2]
+
         fg_bgr = rgba[:, :, [2, 1, 0]].astype(np.float32)
         fg_a = (rgba[:, :, 3:4].astype(np.float32) / 255.0) * alpha
 
         cx = fw // 2
-        cy = int(fh * 0.76)
+        cy = int(fh * (0.80 if self._mode == "CALLOUT" else 0.76))
         x1 = cx - total_w // 2
         y1 = cy - max_h // 2
         x2 = x1 + total_w
         y2 = y1 + max_h
 
-        # Clip safely inside frame bounds
         sx1 = max(0, -x1)
         sy1 = max(0, -y1)
         dx1 = max(0, x1)

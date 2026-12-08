@@ -1,11 +1,14 @@
-"""Hand skeleton overlay, status badge, and debug HUD rendering."""
+"""Hand skeleton overlay, theme/jutsu status badge, REC pill, and debug HUD rendering."""
 
 from __future__ import annotations
+
+from typing import Optional
 
 import cv2
 import numpy as np
 
 import config
+from src.anime_jutsu import JutsuState
 from src.gesture_3d import Holo3DState
 from src.gesture_huss import HussGestureDetector
 from src.tracker import TrackingFrame
@@ -25,15 +28,13 @@ def draw_hand_skeletons(
     frame: np.ndarray,
     tracking: TrackingFrame,
     holo_state: Holo3DState,
+    active_theme: dict | None = None,
 ) -> np.ndarray:
-    """Draw neon cyan/green hand skeletons and red fingertip landmarks."""
+    """Draw themed hand skeletons and red fingertip landmarks."""
+    theme = active_theme or config.COLOR_THEMES[0]
     for hand in tracking.hands:
         pts = np.round(hand.landmarks_px).astype(np.int32)
-        color = (
-            config.COLOR_LEFT_HAND_BGR
-            if hand.hand_id == "real_left"
-            else config.COLOR_RIGHT_HAND_BGR
-        )
+        color = theme["left_hand"] if hand.hand_id == "real_left" else theme["right_hand"]
 
         for i0, i1 in HAND_CONNECTIONS:
             cv2.line(frame, tuple(pts[i0]), tuple(pts[i1]), color, 2, cv2.LINE_AA)
@@ -45,7 +46,6 @@ def draw_hand_skeletons(
             else:
                 cv2.circle(frame, tuple(pt), 3, color, -1, cv2.LINE_AA)
 
-        # Highlight active pinch point
         is_pinching = (
             holo_state.left_pinching
             if hand.hand_id == "real_left"
@@ -53,15 +53,8 @@ def draw_hand_skeletons(
         )
         if is_pinching:
             px, py = int(round(hand.pinch_point_px[0])), int(round(hand.pinch_point_px[1]))
-            cv2.circle(frame, (px, py), 14, config.COLOR_SPHERE_HIGHLIGHT_BGR, 2, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), 14, theme["sphere_hl"], 2, cv2.LINE_AA)
             cv2.circle(frame, (px, py), 5, (255, 255, 255), -1, cv2.LINE_AA)
-
-    if holo_state.using_pose_assist:
-        for anchor in (holo_state.left_anchor_px, holo_state.right_anchor_px):
-            if anchor is not None:
-                ax, ay = int(round(anchor[0])), int(round(anchor[1]))
-                cv2.circle(frame, (ax, ay), 16, config.COLOR_CUBE_BGR, 2, cv2.LINE_AA)
-                cv2.circle(frame, (ax, ay), 5, (255, 255, 255), -1, cv2.LINE_AA)
 
     return frame
 
@@ -74,53 +67,71 @@ def draw_status_hud(
     fps: float,
     muted: bool,
     show_debug: bool,
+    active_theme: dict | None = None,
+    jutsu_state: Optional[JutsuState] = None,
+    jutsu_enabled: bool = True,
+    recording_elapsed: Optional[float] = None,
 ) -> np.ndarray:
-    """Draw top-left status badge, subtle summon hint, footer hotkeys, and optional debug HUD."""
+    """Draw top-left status badge, REC indicator (live only), footer hotkeys, and debug HUD."""
+    theme = active_theme or config.COLOR_THEMES[0]
     fh, fw = frame.shape[:2]
-    n_hands = 2 if holo_state.using_pose_assist else len(tracking.hands)
+    n_hands = len(tracking.hands)
     hand_word = "hand" if n_hands == 1 else "hands"
-    assist_tag = " (palms assist)" if holo_state.using_pose_assist else ""
 
-    if holo_state.mode_label == "IDLE" and n_hands == 2:
-        status_text = (
-            f"{n_hands} {hand_word} detected{assist_tag} | "
-            "Bring hands close for Gradient Rect or Pinch to grow Purple Sphere"
-        )
+    if jutsu_state is not None and jutsu_state.active_label:
+        mode_str = jutsu_state.active_label
+    elif holo_state.mode_label == "IDLE" and n_hands == 2:
+        mode_str = "Hands close = Elastic Rect | Pinch = Sphere"
     else:
-        status_text = f"{n_hands} {hand_word} detected{assist_tag} | Mode: {holo_state.mode_label}"
+        mode_str = holo_state.mode_label
 
+    status_text = f"{n_hands} {hand_word} | {mode_str} | {theme['name']}"
+    if not jutsu_enabled:
+        status_text += " | Jutsu OFF"
     if muted:
         status_text += " | MUTED"
 
     font = cv2.FONT_HERSHEY_SIMPLEX
-    (tw, th), _ = cv2.getTextSize(status_text, font, 0.55, 1)
+    (tw, th), _ = cv2.getTextSize(status_text, font, 0.52, 1)
     pad_x, pad_y = 14, 10
     bx1, by1 = 14, 14
     bx2, by2 = min(fw - 14, bx1 + tw + pad_x * 2), by1 + th + pad_y * 2
 
     roi = frame[by1:by2, bx1:bx2]
-    dark = np.zeros_like(roi)
-    frame[by1:by2, bx1:bx2] = cv2.addWeighted(roi, 0.35, dark, 0.65, 0)
+    frame[by1:by2, bx1:bx2] = cv2.addWeighted(roi, 0.35, np.zeros_like(roi), 0.65, 0)
     cv2.rectangle(frame, (bx1, by1), (bx2, by2), (90, 95, 110), 1, cv2.LINE_AA)
     cv2.putText(
         frame,
         status_text,
         (bx1 + pad_x, by1 + pad_y + th),
         font,
-        0.55,
+        0.52,
         (240, 248, 255),
         1,
         cv2.LINE_AA,
     )
 
-    # Compact footer hotkey hint
-    hint = "[H] Skeleton   [D] Debug   [F] Fullscreen   [M] Mute   [SPACE] Test Huss   [Q/ESC] Quit"
-    (hw, hh), _ = cv2.getTextSize(hint, font, 0.45, 1)
+    # Top-right ● REC indicator (never included in CleanVideoRecorder output)
+    if recording_elapsed is not None:
+        mins = int(recording_elapsed // 60)
+        secs = int(recording_elapsed % 60)
+        rec_txt = f"REC {mins:02d}:{secs:02d}"
+        (rw, rh), _ = cv2.getTextSize(rec_txt, font, 0.55, 2)
+        rx2, ry1 = fw - 14, 14
+        rx1, ry2 = max(14, rx2 - rw - 44), ry1 + rh + 18
+        r_roi = frame[ry1:ry2, rx1:rx2]
+        frame[ry1:ry2, rx1:rx2] = cv2.addWeighted(r_roi, 0.30, np.zeros_like(r_roi), 0.70, 0)
+        cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (60, 60, 235), 1, cv2.LINE_AA)
+        cv2.circle(frame, (rx1 + 16, (ry1 + ry2) // 2), 6, (40, 40, 255), -1, cv2.LINE_AA)
+        cv2.putText(frame, rec_txt, (rx1 + 30, ry1 + rh + 8), font, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+
+    hint = "[H] Skel  [D] Debug  [F] Full  [C] Theme  [J] Jutsu  [R] Rec  [M] Mute  [SPACE] Huss  [Q] Quit"
+    (hw, hh), _ = cv2.getTextSize(hint, font, 0.43, 1)
     hx1, hy1 = 14, fh - hh - 20
     hx2, hy2 = min(fw - 14, hx1 + hw + 20), fh - 8
     roi_h = frame[hy1:hy2, hx1:hx2]
     frame[hy1:hy2, hx1:hx2] = cv2.addWeighted(roi_h, 0.45, np.zeros_like(roi_h), 0.55, 0)
-    cv2.putText(frame, hint, (hx1 + 10, hy2 - 6), font, 0.45, (200, 210, 220), 1, cv2.LINE_AA)
+    cv2.putText(frame, hint, (hx1 + 10, hy2 - 6), font, 0.43, (200, 210, 220), 1, cv2.LINE_AA)
 
     if show_debug:
         pose = tracking.pose
@@ -135,17 +146,22 @@ def draw_status_hud(
 
         r_dbg = huss_detector.debug_info["real_right"]
         l_dbg = huss_detector.debug_info["real_left"]
+        geom_dbg = ", ".join(
+            f"{h.hand_id}:im={h.im_tip_dist_norm:.2f}/{h.im_v_angle_deg:.0f}deg/claw={h.claw_finger_count}"
+            for h in tracking.hands
+        )
         lines = [
-            f"FPS: {fps:.1f} | Pose: {'OK' if pose.pose_detected else 'FALLBACK'}",
-            f"Morph alpha: {holo_state.morph_alpha:.2f} | Vis: {holo_state.visibility:.2f} | Sphere growth: {holo_state.sphere_growth:.2f}",
-            f"Pinch ratios: " + ", ".join(f"{k}={v:.2f}" for k, v in holo_state.pinch_ratios.items()),
+            f"FPS: {fps:.1f} | Pose: {'OK' if pose.pose_detected else 'FALLBACK'} | Async: {config.USE_ASYNC_TRACKER}",
+            f"Morph: {holo_state.morph_alpha:.2f} | Vis: {holo_state.visibility:.2f} | Sphere: {holo_state.sphere_growth:.2f}",
+            f"Pinch: " + ", ".join(f"{k}={v:.2f}" for k, v in holo_state.pinch_ratios.items()),
+            f"Jutsu geom: {geom_dbg}",
             f"R-Arm rel_x={r_dbg['rel_x']:+.2f} vel={r_dbg['vel_x']:+.2f} armed={r_dbg['armed']}",
             f"L-Arm rel_x={l_dbg['rel_x']:+.2f} vel={l_dbg['vel_x']:+.2f} armed={l_dbg['armed']}",
         ]
         y_txt = by2 + 26
         for line in lines:
-            cv2.putText(frame, line, (18, y_txt), font, 0.50, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(frame, line, (18, y_txt), font, 0.50, (140, 255, 220), 1, cv2.LINE_AA)
-            y_txt += 22
+            cv2.putText(frame, line, (18, y_txt), font, 0.48, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, line, (18, y_txt), font, 0.48, (140, 255, 220), 1, cv2.LINE_AA)
+            y_txt += 21
 
     return frame

@@ -1,4 +1,4 @@
-"""One-time setup script to download MediaPipe models and extract the Huss SFX clip."""
+"""One-time setup script to download MediaPipe models and extract audio SFX clips."""
 
 from __future__ import annotations
 
@@ -44,14 +44,17 @@ def download_file(url: str, dest: Path, min_bytes: int = 100_000) -> None:
     print(f"[setup] Saved {dest} ({dest.stat().st_size:,} bytes)")
 
 
-def extract_huss_sfx(
+def extract_audio_clip(
     mp3_path: Path,
     wav_path: Path,
     start_sec: float,
     end_sec: float,
+    fade_in_ms: float = 5.0,
+    fade_out_ms: float = 20.0,
+    gain: float = 0.90,
     force: bool = False,
 ) -> None:
-    """Decode huss.mp3 with QtMultimedia and export one clean normalized Huss WAV clip."""
+    """Decode an MP3 file with QtMultimedia and export a trimmed, normalized stereo WAV clip."""
     if wav_path.exists() and wav_path.stat().st_size > 1000 and not force:
         print(f"[setup] SFX already exists: {wav_path.name} ({wav_path.stat().st_size:,} bytes)")
         return
@@ -118,9 +121,8 @@ def extract_huss_sfx(
 
     clip = stereo[start_idx:end_idx].copy()
 
-    # Apply smooth raised-cosine fade-in/out to prevent clicks
-    fade_in_n = min(len(clip) // 4, int(round(config.SFX_FADE_IN_MS * sr / 1000.0)))
-    fade_out_n = min(len(clip) // 3, int(round(config.SFX_FADE_OUT_MS * sr / 1000.0)))
+    fade_in_n = min(len(clip) // 4, int(round(fade_in_ms * sr / 1000.0)))
+    fade_out_n = min(len(clip) // 3, int(round(fade_out_ms * sr / 1000.0)))
     if fade_in_n > 0:
         env_in = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade_in_n, dtype=np.float32)))
         clip[:fade_in_n] *= env_in[:, None]
@@ -130,7 +132,7 @@ def extract_huss_sfx(
 
     peak = float(np.max(np.abs(clip)))
     if peak > 1e-6:
-        clip *= config.SFX_GAIN / peak
+        clip *= gain / peak
 
     out_int16 = np.clip(clip * 32767.0, -32768.0, 32767.0).astype(np.int16)
     tmp_wav = wav_path.with_suffix(".wav.tmp")
@@ -141,24 +143,49 @@ def extract_huss_sfx(
 
 
 def ensure_all_assets(force_sfx: bool = False) -> None:
-    """Ensure both MediaPipe task models and the extracted Huss SFX WAV exist."""
+    """Ensure MediaPipe task models and extracted SFX WAV clips exist."""
     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     config.ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
     download_file(config.HAND_MODEL_URL, config.HAND_MODEL_PATH)
     download_file(config.POSE_MODEL_URL, config.POSE_MODEL_PATH)
-    extract_huss_sfx(
+    extract_audio_clip(
         config.SOURCE_MP3_PATH,
         config.SFX_WAV_PATH,
         config.SFX_START_SEC,
         config.SFX_END_SEC,
+        fade_in_ms=config.SFX_FADE_IN_MS,
+        fade_out_ms=config.SFX_FADE_OUT_MS,
+        gain=config.SFX_GAIN,
         force=force_sfx,
     )
+    if config.DOMAIN_MP3_PATH.exists():
+        extract_audio_clip(
+            config.DOMAIN_MP3_PATH,
+            config.DOMAIN_WAV_PATH,
+            config.DOMAIN_SFX_START_SEC,
+            config.DOMAIN_SFX_END_SEC,
+            fade_in_ms=10.0,
+            fade_out_ms=40.0,
+            gain=0.90,
+            force=force_sfx,
+        )
+    if config.CHIDORI_MP3_PATH.exists():
+        extract_audio_clip(
+            config.CHIDORI_MP3_PATH,
+            config.CHIDORI_WAV_PATH,
+            config.CHIDORI_SFX_START_SEC,
+            config.CHIDORI_SFX_END_SEC,
+            fade_in_ms=5.0,
+            fade_out_ms=40.0,
+            gain=0.85,
+            force=force_sfx,
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Setup models and audio assets for Huss-Huss CV app.")
-    parser.add_argument("--force-sfx", action="store_true", help="Re-extract assets/huss_sfx.wav from huss.mp3")
+    parser.add_argument("--force-sfx", action="store_true", help="Re-extract WAV SFX clips from MP3 files")
     args = parser.parse_args()
     ensure_all_assets(force_sfx=args.force_sfx)
 

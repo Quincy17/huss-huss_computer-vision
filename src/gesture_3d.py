@@ -1,4 +1,4 @@
-"""3D gesture state controller: elastic 3D curved gradient rectangle & small-to-big purple pinch sphere."""
+"""3D gesture state controller: elastic 3D curved gradient rectangle & interactive small-to-big sphere."""
 
 from __future__ import annotations
 
@@ -121,10 +121,13 @@ class Holo3DState:
     elastic_twist_lr: tuple[float, float] = (0.0, 0.0)
     elastic_wave_phase: float = 0.0
     elastic_wave_amp: float = 0.0
+    orbit_phase: float = 0.0
+    orbit_speed: float = 1.0
+    is_supercharged: bool = False
 
 
 class Holo3DStateController:
-    """Manages close-hands elastic 3D curved gradient rectangle and small-to-big purple pinch sphere."""
+    """Manages elastic 3D curved gradient rectangle, interactive sphere, and Hollow Purple fusion."""
 
     def __init__(self) -> None:
         self._pinch_state: dict[str, bool] = {"real_left": False, "real_right": False}
@@ -140,11 +143,15 @@ class Holo3DStateController:
         self._pinch_start_span_px = 0.0
         self._open_palm_since: Optional[float] = None
         self._fist_frames = 0
+        self._supercharge_until = -10.0
 
         self._visibility = 0.0
         self._morph_alpha = 0.0
         self._spin_angle = 0.0
+        self._orbit_phase = 0.0
+        self._orbit_speed = 1.0
         self._sphere_growth = 0.0
+        self._prev_sphere_palm_px: Optional[np.ndarray] = None
 
         self._center_3d = np.array([0.0, 0.0, 0.0], dtype=np.float64)
         self._half_extents = np.array([60.0, 40.0, 0.0], dtype=np.float64)
@@ -164,6 +171,18 @@ class Holo3DStateController:
         self._wave_phase = 0.0
         self._wave_amp = 0.0
         self._prev_palm_y: Optional[tuple[float, float]] = None
+
+    def shatter(self, now: float) -> None:
+        """Immediately shatter active 3D object (e.g. sliced by Huss swipe)."""
+        self._visibility = 0.0
+        self._rect_unlocked = False
+        self._sphere_active = False
+        self._sphere_pinch_hand_id = None
+        self._hands_close_since = None
+        self._open_palm_since = None
+        self._supercharge_until = -10.0
+        self._last_active_time = now - config.HOLO_GRACE_PERIOD_SEC - 1.0
+        self._spring_vel.fill(0.0)
 
     def _update_pinch(self, hand: TrackedHand) -> bool:
         hid = hand.hand_id
@@ -202,7 +221,6 @@ class Holo3DStateController:
 
     @staticmethod
     def _build_rect_basis(p_left: np.ndarray, p_right: np.ndarray) -> tuple[np.ndarray, float]:
-        """Build 3D orthonormal basis with +X glued from left palm to right palm."""
         vec = p_right - p_left
         span_3d = float(np.linalg.norm(vec))
         if span_3d < 1e-4:
@@ -223,7 +241,6 @@ class Holo3DStateController:
 
     @staticmethod
     def _hand_twist_angle(hand: TrackedHand) -> float:
-        """Estimate palm pitch/tilt toward camera for elastic 3D ribbon torsion."""
         v = hand.landmarks_norm[9] - hand.landmarks_norm[0]
         pitch = math.atan2(float(v[2]) * 2.2, max(float(np.linalg.norm(v[:2])), 1e-4))
         return float(np.clip(pitch, -config.ELASTIC_MAX_TWIST_RAD, config.ELASTIC_MAX_TWIST_RAD))
@@ -234,12 +251,19 @@ class Holo3DStateController:
         now: float,
         dt: float,
         huss_last_trigger_time: float,
+        active_theme: dict | None = None,
+        hollow_charging: bool = False,
+        hollow_fused_center_px: Optional[np.ndarray] = None,
+        suppress_holo: bool = False,
+        suppress_hand_ids: set[str] | None = None,
     ) -> Holo3DState:
         dt = float(np.clip(dt, 1e-4, 0.1))
+        theme = active_theme or config.COLOR_THEMES[0]
         fw, fh = frame.frame_w, frame.frame_h
         focal = config.FOV_FOCAL_FACTOR * max(fw, fh)
         world_per_px = config.CAMERA_Z_OFFSET / max(focal, 1.0)
         hands = frame.hands
+        suppressed_ids = suppress_hand_ids or set()
 
         present_ids = {h.hand_id for h in hands}
         for hid in ("real_left", "real_right"):
@@ -251,11 +275,42 @@ class Holo3DStateController:
         pinching_hands: list[TrackedHand] = []
         for hand in hands:
             pinch_ratios[hand.hand_id] = hand.pinch_ratio
-            if self._update_pinch(hand):
+            is_jutsu_posture = (
+                hand.hand_id in suppressed_ids
+                or (
+                    hand.index_extended
+                    and (not hand.ring_extended)
+                    and (not hand.pinky_extended)
+                    and hand.pinch_ratio > 0.24
+                )
+            )
+            if is_jutsu_posture:
+                self._pinch_state[hand.hand_id] = False
+                self._pinch_counter[hand.hand_id] = 0
+            elif self._update_pinch(hand):
                 pinching_hands.append(hand)
 
         any_tight_pinch = len(pinching_hands) > 0
         suppressed_by_huss = (now - huss_last_trigger_time) < config.HUSS_SUPPRESS_3D_SEC
+
+        # Handle Hollow Purple fusion trigger
+        if hollow_fused_center_px is not None:
+            self._sphere_active = True
+            self._supercharge_until = now + config.HOLLOW_SUPERCHARGE_SEC
+            self._morph_alpha = 1.0
+            self._sphere_growth = 0.85
+            fused_r_px = (
+                config.SPHERE_MIN_RADIUS_PX
+                + (config.SPHERE_MAX_RADIUS_PX - config.SPHERE_MIN_RADIUS_PX) * 0.85
+            )
+            self._target_radius = fused_r_px * world_per_px
+            self._target_center = self._inverse_project(
+                float(hollow_fused_center_px[0]), float(hollow_fused_center_px[1]), 0.0, fw, fh
+            )
+            self._center_3d = self._target_center.copy()
+            self._sphere_radius = self._target_radius
+
+        is_supercharged = now < self._supercharge_until
 
         left_anchor_px: Optional[np.ndarray] = None
         right_anchor_px: Optional[np.ndarray] = None
@@ -302,7 +357,8 @@ class Holo3DStateController:
         is_charging = False
         charge_progress = 0.0
         if (
-            not self._sphere_active
+            not hollow_charging
+            and not self._sphere_active
             and not any_tight_pinch
             and not suppressed_by_huss
             and len(hands) == 2
@@ -322,8 +378,15 @@ class Holo3DStateController:
         elif not self._sphere_active:
             self._hands_close_since = None
 
-        # Sphere mode entry / persistence / exit (Pinch starts SMALL -> widen pinch to GROW)
-        if not self._sphere_active and any_tight_pinch:
+        # Sphere mode entry / persistence / exit (paused cleanly while Blue+Red orbs or Jutsu active)
+        if hollow_charging or (suppress_holo and not is_supercharged):
+            self._sphere_active = False
+            self._rect_unlocked = False
+            self._sphere_pinch_hand_id = None
+            self._hands_close_since = None
+            self._open_palm_since = None
+            self._last_active_time = now - config.HOLO_GRACE_PERIOD_SEC - 1.0
+        elif not self._sphere_active and any_tight_pinch:
             primary = min(pinching_hands, key=lambda h: h.pinch_ratio)
             self._sphere_active = True
             self._sphere_pinch_hand_id = primary.hand_id
@@ -338,7 +401,7 @@ class Holo3DStateController:
                 self._morph_alpha = 1.0
                 self._sphere_radius = min_r_world
 
-        elif self._sphere_active:
+        elif self._sphere_active and not is_supercharged:
             if len(hands) == 0:
                 self._sphere_active = False
             elif len(hands) == 1:
@@ -374,67 +437,98 @@ class Holo3DStateController:
         target_active = False
         target_morph = self._morph_alpha
         in_locked_rect = False
+        hand_motion_boost = 0.0
 
-        if self._sphere_active and len(hands) > 0:
+        if not hollow_charging and not (suppress_holo and not is_supercharged) and self._sphere_active and (len(hands) > 0 or is_supercharged):
             target_active = True
             target_morph = 1.0
             if self._visibility < 0.04:
                 self._morph_alpha = 1.0
 
-            p_hand = next(
-                (h for h in hands if h.hand_id == self._sphere_pinch_hand_id),
-                pinching_hands[0] if pinching_hands else hands[0],
-            )
-            self._sphere_pinch_hand_id = p_hand.hand_id
-
-            pinch_open = float(
-                np.clip(
-                    (p_hand.pinch_ratio - self._pinch_baseline_ratio)
-                    / max(config.PINCH_OPEN_DELTA_MAX, 1e-4),
-                    0.0,
-                    1.0,
+            if is_supercharged:
+                self._sphere_growth = max(self._sphere_growth, 0.85)
+                radius_px = (
+                    config.SPHERE_MIN_RADIUS_PX
+                    + (config.SPHERE_MAX_RADIUS_PX - config.SPHERE_MIN_RADIUS_PX)
+                    * self._sphere_growth
                 )
-            )
-            if len(hands) == 2 and left_pinching and right_pinching and self._pinch_start_span_px > 0.0:
-                hand_spread = float(
+                self._target_radius = radius_px * world_per_px
+                if len(hands) == 2:
+                    self._target_center = 0.5 * (p_l + p_r)
+                elif len(hands) == 1:
+                    self._target_center = self._inverse_project(
+                        float(hands[0].pinch_point_px[0]),
+                        float(hands[0].pinch_point_px[1]),
+                        0.0,
+                        fw,
+                        fh,
+                    )
+            else:
+                p_hand = next(
+                    (h for h in hands if h.hand_id == self._sphere_pinch_hand_id),
+                    pinching_hands[0] if pinching_hands else hands[0],
+                )
+                self._sphere_pinch_hand_id = p_hand.hand_id
+
+                if self._prev_sphere_palm_px is not None:
+                    spd_px = float(np.linalg.norm(p_hand.palm_center_px - self._prev_sphere_palm_px)) / dt
+                    hand_motion_boost = float(np.clip(spd_px / 320.0, 0.0, 2.5))
+                self._prev_sphere_palm_px = p_hand.palm_center_px.copy()
+
+                pinch_open = float(
                     np.clip(
-                        (d_px - self._pinch_start_span_px) / config.PINCH_SPREAD_MAX_DELTA_PX,
+                        (p_hand.pinch_ratio - self._pinch_baseline_ratio)
+                        / max(config.PINCH_OPEN_DELTA_MAX, 1e-4),
                         0.0,
                         1.0,
                     )
                 )
-            else:
-                hand_spread = 0.0
-
-            self._sphere_growth = max(pinch_open, hand_spread)
-            radius_px = (
-                config.SPHERE_MIN_RADIUS_PX
-                + (config.SPHERE_MAX_RADIUS_PX - config.SPHERE_MIN_RADIUS_PX) * self._sphere_growth
-            )
-            self._target_radius = radius_px * world_per_px
-
-            if len(hands) == 2:
-                self._target_center = 0.5 * (p_l + p_r)
-                self._target_rect_quat = rotmat_to_quat(r_rect)
-                hx = max(0.5 * span_3d, 6.0)
-                hy = float(
-                    np.clip(
-                        config.RECT_ASPECT_RATIO * span_3d,
-                        18.0 * world_per_px,
-                        210.0 * world_per_px,
+                if len(hands) == 2 and left_pinching and right_pinching and self._pinch_start_span_px > 0.0:
+                    hand_spread = float(
+                        np.clip(
+                            (d_px - self._pinch_start_span_px) / config.PINCH_SPREAD_MAX_DELTA_PX,
+                            0.0,
+                            1.0,
+                        )
                     )
-                )
-                self._target_extents = np.array([hx, hy, 0.0], dtype=np.float64)
-            else:
-                if p_hand.palm_center_px[0] < fw * 0.5:
-                    left_anchor_px = p_hand.pinch_point_px.copy()
                 else:
-                    right_anchor_px = p_hand.pinch_point_px.copy()
-                self._target_center = self._inverse_project(
-                    float(p_hand.pinch_point_px[0]), float(p_hand.pinch_point_px[1]), 0.0, fw, fh
-                )
+                    hand_spread = 0.0
 
-        elif len(hands) == 2 and not suppressed_by_huss:
+                self._sphere_growth = max(pinch_open, hand_spread)
+                radius_px = (
+                    config.SPHERE_MIN_RADIUS_PX
+                    + (config.SPHERE_MAX_RADIUS_PX - config.SPHERE_MIN_RADIUS_PX)
+                    * self._sphere_growth
+                )
+                self._target_radius = radius_px * world_per_px
+
+                if len(hands) == 2:
+                    self._target_center = 0.5 * (p_l + p_r)
+                    self._target_rect_quat = rotmat_to_quat(r_rect)
+                    hx = max(0.5 * span_3d, 6.0)
+                    hy = float(
+                        np.clip(
+                            config.RECT_ASPECT_RATIO * span_3d,
+                            18.0 * world_per_px,
+                            210.0 * world_per_px,
+                        )
+                    )
+                    self._target_extents = np.array([hx, hy, 0.0], dtype=np.float64)
+                else:
+                    if p_hand.palm_center_px[0] < fw * 0.5:
+                        left_anchor_px = p_hand.pinch_point_px.copy()
+                    else:
+                        right_anchor_px = p_hand.pinch_point_px.copy()
+                    self._target_center = self._inverse_project(
+                        float(p_hand.pinch_point_px[0]),
+                        float(p_hand.pinch_point_px[1]),
+                        0.0,
+                        fw,
+                        fh,
+                    )
+
+        elif not hollow_charging and not suppress_holo and len(hands) == 2 and not suppressed_by_huss:
+            self._prev_sphere_palm_px = None
             if self._rect_unlocked:
                 target_active = True
                 target_morph = 0.0
@@ -460,14 +554,19 @@ class Holo3DStateController:
                 is_charging = True
 
         elif len(hands) == 1:
+            self._prev_sphere_palm_px = None
             h_single = hands[0]
             if h_single.palm_center_px[0] < fw * 0.5:
                 left_anchor_px = h_single.palm_center_px.copy()
             else:
                 right_anchor_px = h_single.palm_center_px.copy()
+        else:
+            self._prev_sphere_palm_px = None
 
         # Visibility + Grace Period
-        if target_active:
+        if hollow_charging or (suppress_holo and not is_supercharged):
+            vis_target = 0.0
+        elif target_active:
             self._last_active_time = now
             vis_target = 1.0
         elif (now - self._last_active_time) <= config.HOLO_GRACE_PERIOD_SEC:
@@ -475,9 +574,12 @@ class Holo3DStateController:
         else:
             vis_target = 0.0
 
-        vis_speed = (
-            config.VISIBILITY_IN_SPEED if vis_target > self._visibility else config.VISIBILITY_OUT_SPEED
-        )
+        if suppress_holo and not is_supercharged:
+            vis_speed = 26.0
+        else:
+            vis_speed = (
+                config.VISIBILITY_IN_SPEED if vis_target > self._visibility else config.VISIBILITY_OUT_SPEED
+            )
         self._visibility += (vis_target - self._visibility) * (1.0 - math.exp(-vis_speed * dt))
         if self._visibility < 0.02 and vis_target == 0.0:
             self._visibility = 0.0
@@ -496,15 +598,22 @@ class Holo3DStateController:
         self._morph_alpha = float(np.clip(self._morph_alpha, 0.0, 1.0))
         e = smoothstep(self._morph_alpha)
 
-        # Sphere Ambient Rotation
-        self._spin_angle = (self._spin_angle + config.SPHERE_AUTO_SPIN_RAD_PER_SEC * dt) % (
-            2.0 * math.pi
+        # Sphere Ambient + Interactive Spin & Orbit Speed
+        target_orbit_speed = (
+            1.0
+            + 2.4 * self._sphere_growth
+            + 1.2 * hand_motion_boost
+            + (1.8 if is_supercharged else 0.0)
         )
+        self._orbit_speed += (target_orbit_speed - self._orbit_speed) * (1.0 - math.exp(-8.0 * dt))
+        self._spin_angle = (
+            self._spin_angle + config.SPHERE_AUTO_SPIN_RAD_PER_SEC * self._orbit_speed * dt
+        ) % (2.0 * math.pi)
+        self._orbit_phase = (self._orbit_phase + 2.2 * self._orbit_speed * dt) % (2.0 * math.pi)
+
         q_sphere = rotmat_to_quat(euler_xyz_to_rotmat(0.28, self._spin_angle, 0.12))
         q_target = quat_slerp(self._target_rect_quat, q_sphere, e)
 
-        # Adaptive Pose Stiffness:
-        # Zero-lag direct hand lock in Elastic Rectangle mode, silky glide during Rect <-> Sphere morph
         fresh_spawn = self._visibility < 0.05 and target_active
         if fresh_spawn:
             self._center_3d = self._target_center.copy()
@@ -599,8 +708,8 @@ class Holo3DStateController:
         )
         self._wave_amp += (target_wave_amp - self._wave_amp) * (1.0 - math.exp(-10.0 * dt))
 
-        c0 = np.array(config.COLOR_CUBE_BGR, dtype=np.float32)
-        c1 = np.array(config.COLOR_SPHERE_BGR, dtype=np.float32)
+        c0 = np.array(theme["rect_accent"], dtype=np.float32)
+        c1 = np.array((255, 70, 185) if is_supercharged else theme["sphere"], dtype=np.float32)
         color_bgr = tuple(int(round(v)) for v in ((1.0 - e) * c0 + e * c1))
 
         if is_charging and self._visibility <= 0.02:
@@ -610,7 +719,7 @@ class Holo3DStateController:
         elif e < 0.08:
             mode_label = "ELASTIC 3D RECT"
         elif e > 0.92:
-            mode_label = "3D SPHERE"
+            mode_label = "HOLLOW PURPLE" if is_supercharged else "3D SPHERE"
         else:
             mode_label = "MORPHING"
 
@@ -640,4 +749,7 @@ class Holo3DStateController:
             elastic_twist_lr=(float(self._twist_l), float(self._twist_r)),
             elastic_wave_phase=float(self._wave_phase),
             elastic_wave_amp=float(self._wave_amp),
+            orbit_phase=float(self._orbit_phase),
+            orbit_speed=float(self._orbit_speed),
+            is_supercharged=is_supercharged,
         )
